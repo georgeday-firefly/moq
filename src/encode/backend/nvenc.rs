@@ -279,6 +279,7 @@ impl Nvenc {
 					vui.colourPrimaries = primaries;
 					vui.transferCharacteristics = transfer;
 					vui.colourMatrix = matrix;
+					vui.bitstreamRestrictionFlag = 1;
 				}
 				Codec::H265 => {
 					cfg.encodeCodecConfig.hevcConfig.set_repeatSPSPPS(1);
