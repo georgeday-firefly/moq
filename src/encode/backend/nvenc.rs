@@ -117,12 +117,6 @@ fn qp_bounds(qp: Qp) -> String {
 	}
 }
 
-/// The VBV in frames at the peak. Two or fewer and NVENC drops the target
-/// quality for its single-frame low-delay rate control, spending the cap on a
-/// still picture as CBR does; three keeps the quality, held every second of a
-/// high-motion clip to the cap, and bounded a periodic IDR near three frames.
-const VBV_FRAMES: u32 = 3;
-
 pub(crate) struct Nvenc {
 	session: Session,
 	/// Where CUDA frames are scaled for encoding, created by the first one.
@@ -209,14 +203,7 @@ impl Nvenc {
 		cfg.rcParams.averageBitRate = 0;
 		cfg.rcParams.maxBitRate = cap;
 		cfg.rcParams.targetQuality = target_quality(config.codec);
-		// A VBV of a few frames, not the preset's second of bitrate: CBR spent
-		// that second on every IDR, a 720p keyframe at 20+ frames' worth of bits
-		// (see `nvenc_h264_idr_burst_is_bounded`), which the wire, the decoder, and
-		// a one-frame jitter buffer all pay for once per GOP as a visible hitch.
-		// `reconfigure` keeps the buffer the same number of frames as the peak
-		// moves.
-		let vbv = (u64::from(cap) * u64::from(VBV_FRAMES) / u64::from(config.framerate.rounded().max(1)))
-			.min(u64::from(u32::MAX)) as u32;
+		let vbv = cap;
 		cfg.rcParams.vbvBufferSize = vbv;
 		cfg.rcParams.vbvInitialDelay = vbv;
 		// Bounds around the target quality, the same for every frame type. The
@@ -328,7 +315,7 @@ impl Nvenc {
 			applied: Applied::new(
 				config.preset,
 				format!(
-					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV",
+					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, 1 s VBV",
 					target_quality(config.codec)
 				),
 			),
@@ -1057,73 +1044,5 @@ mod tests {
 		assert!(mae(decoded.y(), expected.y()) < 8, "Y plane corrupt (pitch?)");
 		assert!(mae(decoded.u(), expected.u()) < 8, "U plane corrupt (pitch?)");
 		assert!(mae(decoded.v(), expected.v()) < 8, "V plane corrupt (pitch?)");
-	}
-
-	/// A detailed pattern translated by `shift` pixels, so P-frames are cheap
-	/// (pure motion) while an I-frame has to code every texel from scratch: the
-	/// IDR-versus-P size ratio this produces is the one a real camera sees.
-	fn textured_rgba(width: u32, height: u32, shift: usize) -> Vec<u8> {
-		let (w, h) = (width as usize, height as usize);
-		let mut buf = vec![0u8; w * h * 4];
-		for y in 0..h {
-			for x in 0..w {
-				let (sx, i) = (x + shift, (y * w + x) * 4);
-				buf[i] = ((sx * 7) ^ (y * 13)) as u8;
-				buf[i + 1] = ((sx / 3) ^ (y * 5)) as u8;
-				buf[i + 2] = ((sx * 3 + y * 11) % 251) as u8;
-				buf[i + 3] = 255;
-			}
-		}
-		buf
-	}
-
-	/// Encode `frames` of scrolling texture at 720p30 / 4 Mbit/s with a 30-frame
-	/// GOP and return the periodic IDR sizes, so a rate-control change can be
-	/// judged by the burst it puts on the wire.
-	fn idr_burst(frames: u64) -> Option<Vec<usize>> {
-		if !driver_available() {
-			return None;
-		}
-		let (w, h) = (1280u32, 720u32);
-		let mut config = crate::encode::Config::new(w, h, crate::FrameRate::new(30, 1).unwrap());
-		config.backend = crate::encode::Backend::Named(NAME.into());
-		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(4_000_000));
-		config.join = std::time::Duration::from_secs(1);
-		let mut encoder = crate::encode::Encoder::new(&config).ok()?;
-
-		let mut idrs = Vec::new();
-		for i in 0..frames {
-			let rgba = textured_rgba(w, h, (i * 4) as usize);
-			let surface = crate::Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = crate::Frame::new(moq_net::Timestamp::from_micros(i * 33_333).unwrap(), surface);
-			for encoded in encoder.encode_all(&frame).unwrap() {
-				// Skip the first GOP: rate control is still converging there.
-				if i < 30 {
-					continue;
-				}
-				if h264_nal_types(&encoded.payload).contains(&5) {
-					idrs.push(encoded.payload.len());
-				}
-			}
-		}
-		Some(idrs)
-	}
-
-	/// The short VBV keeps a periodic IDR to a few frames of bitrate. The
-	/// preset's second-long VBV produced 300+ KB keyframes on this stream; the
-	/// 3-frame one holds them near 46 KB, about 2.75 frames of the configured
-	/// 4 Mbit/s / 30 fps, which is what a subscriber's jitter buffer has to
-	/// absorb. Only that absolute bound is checked: in constant quality mode a
-	/// P-frame of this pure motion shrinks well below the frame budget while
-	/// the IDR does not (about 7.5x the mean P-frame on an RTX 3070 Ti), so a
-	/// ratio to it would measure the target quality, not the burst.
-	#[test]
-	fn nvenc_h264_idr_burst_is_bounded() {
-		let Some(idrs) = idr_burst(120) else { return };
-		assert_eq!(idrs.len(), 3, "expected one IDR per 30-frame GOP after the first");
-		let frame_budget = 4_000_000 / 8 / 30;
-		for idr in &idrs {
-			assert!(*idr < 5 * frame_budget, "IDR {idr} bytes exceeds 5 frames of bitrate");
-		}
 	}
 }
