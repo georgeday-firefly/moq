@@ -123,6 +123,8 @@ fn qp_bounds(qp: Qp) -> String {
 /// high-motion clip to the cap, and bounded a periodic IDR near three frames.
 const VBV_FRAMES: u32 = 3;
 
+const KEYFRAME_QP_STEP: u8 = 4;
+
 pub(crate) struct Nvenc {
 	session: Session,
 	/// Where CUDA frames are scaled for encoding, created by the first one.
@@ -226,10 +228,13 @@ impl Nvenc {
 			cfg.rcParams.set_enableMinQP(1);
 			cfg.rcParams.minQP = frame_qp(min.min(Qp::LIMIT));
 		}
-		if let Some(max) = config.qp.max {
-			cfg.rcParams.set_enableMaxQP(1);
-			cfg.rcParams.maxQP = frame_qp(max.min(Qp::LIMIT));
-		}
+		let max = config.qp.max.map_or(Qp::LIMIT, |max| max.min(Qp::LIMIT));
+		let keyframe = max.min(target_quality(config.codec) - KEYFRAME_QP_STEP);
+		cfg.rcParams.set_enableMaxQP(1);
+		cfg.rcParams.maxQP = NV_ENC_QP {
+			qpIntra: u32::from(keyframe),
+			..frame_qp(max)
+		};
 
 		// Two codec-specific knobs the importer relies on, verified on hardware:
 		//   - repeatSPSPPS: emit the parameter sets in-band ahead of *every* IDR,
@@ -328,7 +333,7 @@ impl Nvenc {
 			applied: Applied::new(
 				config.preset,
 				format!(
-					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV",
+					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV, keyframes at QP {keyframe} or finer",
 					target_quality(config.codec)
 				),
 			),
