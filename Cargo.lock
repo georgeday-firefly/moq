@@ -1166,8 +1166,7 @@ dependencies = [
 [[package]]
 name = "moq-video"
 version = "0.22.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a30bb29cbdc4724c62bcceba0d8f677e422744c967220e3c5b312585c2424b7"
+source = "git+https://github.com/georgeday-firefly/moq?rev=31dde31000382b6739991d7ee7a84f6d5312c8af#31dde31000382b6739991d7ee7a84f6d5312c8af"
 dependencies = [
  "anyhow",
  "ash",

@@ -90,8 +90,31 @@ struct Inner {
 struct State {
 	listeners: usize,
 	/// The running decode session's channel; `None` while idle.
-	sender: Option<broadcast::Sender<Item>>,
+	sender: Option<Channels>,
 	task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+struct Channels {
+	items: broadcast::Sender<Item>,
+	latest: broadcast::Sender<Picture>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Picture {
+	pub group: u64,
+	pub frame: Arc<moq_video::Frame>,
+}
+
+impl Channels {
+	fn frame(&self, group: u64, decoded: moq_video::Frame) {
+		let frame = Arc::new(decoded);
+		let _ = self.items.send(Item::Frame {
+			frame: frame.clone(),
+			ready: kio::clock::now(),
+		});
+		let _ = self.latest.send(Picture { group, frame });
+	}
 }
 
 impl Feed {
@@ -116,6 +139,14 @@ impl Feed {
 	/// A listener attached mid-group sees frames without their [`Item::Group`];
 	/// wait for the next boundary before producing.
 	pub(crate) fn listen(&self) -> Listener {
+		self.attach(|channels| channels.items.subscribe())
+	}
+
+	pub(crate) fn latest(&self) -> Listener<Picture> {
+		self.attach(|channels| channels.latest.subscribe())
+	}
+
+	fn attach<T>(&self, subscribe: impl FnOnce(&Channels) -> broadcast::Receiver<T>) -> Listener<T> {
 		let mut state = self.inner.state.lock().unwrap();
 		state.listeners += 1;
 		// A finished session may not have cleared itself yet (its final lock
@@ -125,12 +156,21 @@ impl Feed {
 			state.sender = None;
 			state.task = None;
 		}
-		if state.sender.is_none() {
-			let (sender, _) = broadcast::channel(CAPACITY);
-			state.task = Some(tokio::spawn(run(self.inner.clone(), sender.clone())));
-			state.sender = Some(sender);
-		}
-		let receiver = state.sender.as_ref().expect("sender ensured above").subscribe();
+		// Register before spawning: on another worker a cached keyframe can
+		// already be decoded before spawn returns.
+		let receiver = match &state.sender {
+			Some(sender) => subscribe(sender),
+			None => {
+				let sender = Channels {
+					items: broadcast::channel(CAPACITY).0,
+					latest: broadcast::channel(1).0,
+				};
+				let receiver = subscribe(&sender);
+				state.task = Some(tokio::spawn(run(self.inner.clone(), sender.clone())));
+				state.sender = Some(sender);
+				receiver
+			}
+		};
 		Listener {
 			feed: self.clone(),
 			receiver,
@@ -138,11 +178,11 @@ impl Feed {
 	}
 }
 
-/// One rung's attachment to the shared feed. Dropping it detaches; dropping
+/// One reader's attachment to the shared feed. Dropping it detaches; dropping
 /// the last one stops the shared subscription and decoder.
-pub(crate) struct Listener {
+pub(crate) struct Listener<T = Item> {
 	feed: Feed,
-	receiver: broadcast::Receiver<Item>,
+	pub(crate) receiver: broadcast::Receiver<T>,
 }
 
 impl Listener {
@@ -158,7 +198,7 @@ impl Listener {
 	}
 }
 
-impl Drop for Listener {
+impl<T> Drop for Listener<T> {
 	fn drop(&mut self) {
 		let mut state = self.feed.inner.state.lock().unwrap();
 		state.listeners -= 1;
@@ -174,11 +214,11 @@ impl Drop for Listener {
 
 /// One decode session: runs until the source ends or errors, then clears
 /// itself from the feed state so the next listener starts a fresh session.
-async fn run(inner: Arc<Inner>, sender: broadcast::Sender<Item>) {
+async fn run(inner: Arc<Inner>, sender: Channels) {
 	match decode(&inner, &sender).await {
 		// Dropping the sender after Finished closes every listener cleanly.
 		Ok(()) => {
-			let _ = sender.send(Item::Finished);
+			let _ = sender.items.send(Item::Finished);
 		}
 		// Dropping the sender without Finished reads as an error downstream.
 		Err(err) => tracing::warn!(%err, "shared decode session failed"),
@@ -187,7 +227,11 @@ async fn run(inner: Arc<Inner>, sender: broadcast::Sender<Item>) {
 	let mut state = inner.state.lock().unwrap();
 	// Only clear if this session is still the current one: a full teardown and
 	// restart may have raced this exit.
-	if state.sender.as_ref().is_some_and(|s| s.same_channel(&sender)) {
+	if state
+		.sender
+		.as_ref()
+		.is_some_and(|s| s.items.same_channel(&sender.items))
+	{
 		state.sender = None;
 		state.task = None;
 	}
@@ -196,7 +240,8 @@ async fn run(inner: Arc<Inner>, sender: broadcast::Sender<Item>) {
 /// Subscribe to the source and decode group for group into the channel.
 /// Decodes at the stream's native size: the rungs share these frames, so
 /// per-rung sizing happens on their side (`Frame::resize`).
-async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), Error> {
+async fn decode(inner: &Inner, channels: &Channels) -> Result<(), Error> {
+	let sender = &channels.items;
 	let container = moq_mux::catalog::hang::Wire::try_from(&inner.config)?;
 
 	// A `Sink` rather than a bare `Decoder`: this loop is a spawned task holding
@@ -244,7 +289,7 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 
 		// A lost group is never finished short, and every rung hears of it now
 		// rather than at a next group that may never come.
-		let item = match decode_group(&container, sink, &mut group, &mut skips, &subscriber, sender).await {
+		let item = match decode_group(&container, sink, &mut group, &mut skips, &subscriber, channels).await {
 			Ok(true) => Item::End(group.end()),
 			Ok(false) => Item::Lost,
 			// A corrupt packet costs its own group, not every rung's track: each group decodes
@@ -323,12 +368,12 @@ async fn decode_group(
 	group: &mut moq_net::group::Consumer,
 	skips: &mut Skips,
 	subscriber: &moq_net::track::Subscriber,
-	sender: &broadcast::Sender<Item>,
+	channels: &Channels,
 ) -> Result<bool, Error> {
 	let mut first = true;
 	let complete = loop {
 		let read = group.read_frame().await;
-		skips.recheck(subscriber, sender);
+		skips.recheck(subscriber, &channels.items);
 		let wire = match read {
 			Ok(Some(wire)) => wire,
 			Ok(None) => break true,
@@ -349,10 +394,7 @@ async fn decode_group(
 
 			decoder.decode(frame.payload, timestamp, keyframe).await?;
 			while let Some(decoded) = decoder.receive()? {
-				let _ = sender.send(Item::Frame {
-					frame: Arc::new(decoded),
-					ready: kio::clock::now(),
-				});
+				channels.frame(group.start, decoded);
 			}
 		}
 	};
@@ -362,10 +404,7 @@ async fn decode_group(
 	decoder.flush().await?;
 	if complete {
 		while let Some(decoded) = decoder.receive()? {
-			let _ = sender.send(Item::Frame {
-				frame: Arc::new(decoded),
-				ready: kio::clock::now(),
-			});
+			channels.frame(group.start, decoded);
 		}
 	} else {
 		while decoder.receive()?.is_some() {}
@@ -552,5 +591,38 @@ mod tests {
 		// The append skips the starts between, which the feed names ahead of the group.
 		assert!(matches!(listener.recv().await, Some(Item::Skip(range)) if range.end == 5 * FRAME));
 		assert_eq!(read_group(&mut listener).await, (5 * FRAME, 2, true));
+	}
+
+	#[tokio::test]
+	async fn latest_shares_playback_pictures_without_retaining_its_queue() {
+		let source = moq_net::broadcast::Info::default().produce();
+		let track = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let feed = feed(&source);
+		let mut reader = feed.latest();
+		let mut viewer = feed.listen();
+		media_group(&track, Open::Append, frames(0, 1)).finish().unwrap();
+		assert!(matches!(viewer.recv().await, Some(Item::Group(0))));
+		let Some(Item::Frame { frame, .. }) = viewer.recv().await else {
+			panic!("no playback frame")
+		};
+		assert!(Arc::ptr_eq(&frame, &reader.receiver.recv().await.unwrap().frame));
+		assert!(matches!(viewer.recv().await, Some(Item::End(_))));
+		for start in [1, 31, 61, 91, 121] {
+			media_group(&track, Open::Append, frames(start, 30)).finish().unwrap();
+			assert!(matches!(viewer.recv().await, Some(Item::Skip(_))));
+			assert_eq!(read_group(&mut viewer).await, (start * FRAME, 30, true));
+		}
+		assert!(matches!(
+			reader.receiver.recv().await,
+			Err(broadcast::error::RecvError::Lagged(149))
+		));
+		let last = reader.receiver.recv().await.unwrap();
+		assert_eq!(last.group, 121 * FRAME);
+		assert_eq!(
+			last.frame.timestamp,
+			moq_net::Timestamp::from_micros(150 * FRAME).unwrap()
+		);
 	}
 }

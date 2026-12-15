@@ -35,6 +35,8 @@ mod catalog;
 mod config;
 mod error;
 mod feed;
+mod frames;
+pub use frames::{FrameSource, Frames, Sample};
 mod pipeline;
 mod rung;
 #[cfg(test)]
@@ -83,6 +85,7 @@ pub struct Transcoder {
 	// Consumers asking for a rung before (or after) it exists queue here.
 	dynamic: moq_net::broadcast::Requests,
 	active: active::Producer,
+	frames: Option<frames::Publisher>,
 }
 
 impl Transcoder {
@@ -107,6 +110,7 @@ impl Transcoder {
 			derived,
 			dynamic,
 			active: active::Producer::default(),
+			frames: None,
 		})
 	}
 
@@ -119,6 +123,16 @@ impl Transcoder {
 		self.active.consume()
 	}
 
+	/// A passive handle for subscribing to native-size decoded pictures.
+	/// Only a live subscription creates demand, independently of the ladder.
+	pub fn frames(&mut self) -> FrameSource {
+		FrameSource(
+			self.frames
+				.get_or_insert_with(|| tokio::sync::watch::channel(None).0)
+				.subscribe(),
+		)
+	}
+
 	/// Serve the ladder until the source broadcast ends.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let Self {
@@ -128,6 +142,7 @@ impl Transcoder {
 			derived,
 			dynamic,
 			active,
+			frames,
 		} = &mut self;
 
 		// The source catalog drives everything; wait for a snapshot with a usable
@@ -182,6 +197,8 @@ impl Transcoder {
 			scale,
 		)
 		.await?;
+
+		ladder.set_frames(frames.take());
 
 		// Publish the derivative catalog before any encoder exists, so subscribers
 		// can pick a rung immediately. Commit so a catalog that cannot be published fails
@@ -1363,7 +1380,8 @@ mod tests {
 		// The passthrough reference (`..`) resolves against the output broadcast's path, so
 		// the output must be minted through an origin: a standalone producer has no path, and
 		// `..` from it would escape, failing the catalog read below.
-		let origin = moq_tokio::origin::spawn();
+		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
+		tokio::spawn(moq_net::clock::run(driver));
 		let output = origin
 			.route("room/transcode", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
@@ -3078,5 +3096,58 @@ mod tests {
 			}
 			transcoder.abort();
 		}
+	}
+
+	#[tokio::test]
+	async fn analysis_follows_tracks_without_an_encoder_or_a_polling_reader() {
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			let mut source = source_catalog(320, 240);
+			let next = source
+				.broadcast
+				.create_track("next", hang::container::track_info(hang::catalog::PRIORITY.video))
+				.unwrap();
+			let mut old = source._track.demand();
+			let mut new = next.demand();
+			let config = Config {
+				ladder: Ladder::new([]).unwrap(),
+				decoder: Decoder {
+					backend: moq_video::decode::Backend::Software,
+					..Default::default()
+				},
+				..Default::default()
+			};
+			let output = moq_net::broadcast::Info::default().produce();
+			let mut transcoder = Transcoder::new(source.broadcast.consume(), output, config).unwrap();
+			let handle = transcoder.frames();
+			let task = tokio::spawn(transcoder.run());
+			assert!(!old.wanted());
+			let mut reader = handle.subscribe();
+			while !old.wanted_changed().await.unwrap() {}
+			media_group(&source._track, Open::Append, frames(0, 1))
+				.finish()
+				.unwrap();
+			assert_eq!(reader.recv().await.unwrap().group, 0);
+
+			let mut video = source.catalog.snapshot().video.renditions["video"].clone();
+			video.track = Some("next".into());
+			{
+				let mut update = source.catalog.modify(None).unwrap();
+				update.video = hang::catalog::Video::default();
+				update.video.insert("video", video).unwrap();
+			}
+			while !new.wanted_changed().await.unwrap() {}
+			while old.wanted_changed().await.unwrap() {}
+			media_group(&next, Open::Append, frames(10, 1)).finish().unwrap();
+			assert_eq!(reader.recv().await.unwrap().group, 10 * FRAME);
+			drop(reader);
+			while new.wanted_changed().await.unwrap() {}
+			let mut stalled = handle.subscribe();
+			while !new.wanted_changed().await.unwrap() {}
+			task.abort();
+			while new.wanted_changed().await.unwrap() {}
+			assert!(stalled.recv().await.is_none());
+		})
+		.await
+		.unwrap();
 	}
 }

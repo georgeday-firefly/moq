@@ -133,3 +133,6 @@ version = "0.2"
 
 [lints.clippy]
 allow_attributes_without_reason = "warn"
+
+[patch.crates-io]
+moq-video = { git = "https://github.com/georgeday-firefly/moq", rev = "31dde31000382b6739991d7ee7a84f6d5312c8af" }

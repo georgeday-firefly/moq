@@ -58,6 +58,7 @@ pub(crate) struct Pipeline {
 	/// The shared live decode of that rendition: one subscription and one
 	/// decoder for every rung serving off it.
 	feed: Feed,
+	frames: Option<crate::frames::Publisher>,
 
 	/// The rungs published for it, each with its catalog entry.
 	rungs: Vec<Published>,
@@ -82,6 +83,13 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
+	pub(crate) fn set_frames(&mut self, frames: Option<crate::frames::Publisher>) {
+		self.frames = frames;
+		if let Some(tx) = &self.frames {
+			tx.send_replace(Some(self.feed.clone()));
+		}
+	}
+
 	/// Resolve the ladder against the chosen source rendition, probing a catalog
 	/// entry per rung.
 	pub(crate) async fn new(
@@ -111,6 +119,7 @@ impl Pipeline {
 			rendition,
 			scale,
 			feed,
+			frames: None,
 			rungs: Vec::new(),
 			names: Names::default(),
 			probed: VecDeque::new(),
@@ -351,6 +360,9 @@ impl Pipeline {
 				rendition.clone(),
 				self.config.decoder(),
 			);
+			if let Some(tx) = &self.frames {
+				tx.send_replace(Some(self.feed.clone()));
+			}
 		}
 		self.name = name;
 		self.rendition = rendition;
