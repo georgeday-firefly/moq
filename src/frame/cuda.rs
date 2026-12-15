@@ -352,6 +352,21 @@ impl Frame {
 	/// Copy into `dst`, the same size, on `stream` and wait for it. The copy
 	/// engine needs no PTX, unlike [`scale_into`](Self::scale_into).
 	fn copy_into(&self, dst: &Self, stream: &Arc<CudaStream>) -> Result<(), Error> {
+		// SAFETY: both frames have matching dimensions and live through the copy.
+		unsafe { self.copy_to_device(dst.buf.ptr, dst.pitch, stream) }
+	}
+
+	/// Ordinal of the device holding this picture in the current process.
+	pub fn device_ordinal(&self) -> usize {
+		self.buf.ctx.ordinal()
+	}
+
+	/// Copy the visible NV12 rows to another CUDA allocation and wait for this stream.
+	///
+	/// # Safety
+	/// The caller must own an exclusive, non-overlapping destination on this device
+	/// of at least `pitch * height * 3 / 2` bytes, with `pitch >= width`.
+	pub unsafe fn copy_to_device(&self, dst: u64, pitch: u32, stream: &Arc<CudaStream>) -> Result<(), Error> {
 		stream
 			.context()
 			.bind_to_thread()
@@ -370,9 +385,9 @@ impl Frame {
 			dstY: 0,
 			dstMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
 			dstHost: std::ptr::null_mut(),
-			dstDevice: dst.buf.ptr,
+			dstDevice: dst,
 			dstArray: std::ptr::null_mut(),
-			dstPitch: dst.pitch as usize,
+			dstPitch: pitch as usize,
 			WidthInBytes: self.width as usize,
 			Height: self.height as usize * 3 / 2,
 		};
