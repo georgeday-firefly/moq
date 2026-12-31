@@ -133,8 +133,8 @@ impl Ladder {
 
 	/// The rungs this ladder yields from a source catalog's `video`, lowest first, for a
 	/// transcode starting on this snapshot on a host that decodes every codec this crate
-	/// supports: those no larger than the rendition it would decode and below its
-	/// advertised bitrate, keeping one at equal resolution only when that bitrate is known.
+	/// supports. Smaller rungs qualify at any bitrate. An equal-size rung must
+	/// undercut the source's advertised bitrate.
 	///
 	/// Pure, so a caller can list a transcode's candidate rungs without running one.
 	/// A transcode can publish others: it omits any rung its encoder refuses, a host

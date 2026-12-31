@@ -295,8 +295,8 @@ fn is_supported_av1(av1: &AV1) -> bool {
 }
 
 /// Resolve the configured rungs against the source: derive geometry from the
-/// source aspect ratio and drop any rung larger than the source, at or above its
-/// known bitrate, or at its resolution with its bitrate unknown.
+/// source aspect ratio. Smaller pictures always qualify. At the same resolution
+/// a rung must undercut a known source bitrate.
 ///
 /// The names are placeholders: [`Names`] decides whether a rung keeps the name
 /// its predecessor was serving or takes a fresh one.
@@ -314,10 +314,7 @@ pub(crate) fn resolve_rungs(ladder: &Ladder, source_name: &str, source: &VideoCo
 			continue;
 		}
 		// At equal resolution, only a known lower bitrate makes a rung useful.
-		if side == source_side && source.bitrate.is_none() {
-			continue;
-		}
-		if source.bitrate.is_some_and(|rate| rung.bitrate.as_bps() >= rate) {
+		if side == source_side && source.bitrate.is_none_or(|rate| rung.bitrate.as_bps() >= rate) {
 			continue;
 		}
 		let scale = |dimension| ((dimension * side + source_side / 2) / source_side) & !1;
@@ -677,7 +674,7 @@ mod tests {
 		.unwrap();
 		for (picture, expected) in [
 			(source(1920, 1080, None), vec![240, 360, 480, 720]),
-			(source(1280, 720, Some(1_000_000)), vec![240, 360]),
+			(source(1280, 720, Some(1_000_000)), vec![240, 360, 480]),
 			(source(320, 180, None), vec![]),
 			(source(1920, 1080, Some(6_000_000)), vec![240, 360, 480, 720]),
 		] {
@@ -688,6 +685,14 @@ mod tests {
 			);
 			assert!(resolved.windows(2).all(|pair| pair[0].bitrate < pair[1].bitrate));
 		}
+	}
+
+	#[test]
+	fn downscaling_keeps_a_rung_above_the_source_bitrate() {
+		let ladder = Ladder::new([Rung::new(360, moq_net::bandwidth::Rate::from_bps(500_000))]).unwrap();
+		let resolved = resolve_rungs(&ladder, "main", &source(1280, 720, Some(221_546))).unwrap();
+		assert_eq!(resolved.len(), 1);
+		assert_eq!(resolved[0].name, "video/360p");
 	}
 
 	#[test]
@@ -957,11 +962,11 @@ mod tests {
 				vec![("video", source(1280, 720, Some(9_000_000)))],
 				vec![240, 360, 480, 720],
 			),
-			// At the 480p rung's own maximum, which it must undercut.
+			// A smaller picture is useful even when its bitrate matches or exceeds the source's.
 			(
 				"bitrate-capped",
 				vec![("video", source(1920, 1080, Some(capped)))],
-				vec![240, 360],
+				vec![240, 360, 480, 720],
 			),
 			("too small", vec![("video", source(320, 180, None))], vec![]),
 			(

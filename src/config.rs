@@ -15,11 +15,9 @@ use crate::Ladder;
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Candidate output renditions, lowest first. Only rungs strictly below the
-	/// source survive: a rung is dropped when its short side exceeds the source, when
-	/// its bitrate is not below the source bitrate (when known), or when it
-	/// matches the source short side without a known source bitrate to undercut. A
-	/// 480p source is never transcoded up to 720p.
+	/// Candidate output renditions, lowest first. Rungs with a shorter side than
+	/// the source are offered regardless of bitrate. Equal sizes require a known
+	/// lower output bitrate. A 480p source is never transcoded up to 720p.
 	///
 	/// Filtering drops rungs but never reorders them, so the surviving ladder is
 	/// still ascending. Build it with [`Ladder::new`](crate::Ladder::new), which
